@@ -4,6 +4,7 @@ import os
 import sqlite3
 from datetime import datetime
 from html import escape
+from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
@@ -14,19 +15,21 @@ from aiogram.types import (
     ReplyKeyboardMarkup, KeyboardButton, LabeledPrice, PreCheckoutQuery
 )
 
-TOKEN = os.getenv("BOT_TOKEN", "9081518200:AAEui3miZvHDKsEvxir1XK09zhQTIWHYwAU").strip()
+BASE_DIR = Path(__file__).resolve().parent
+
+TOKEN = os.getenv("BOT_TOKEN", "9081518200:AAFLzSYqkS2Mjvf7epozn1L9HGroL0rC7O8").strip()
 ADMIN_ID = int(os.getenv("ADMIN_ID", "8198455481"))
 SUPPORT = os.getenv("SUPPORT_USERNAME", "Edo_Hakobyan").lstrip("@")
 CARD_BANK = os.getenv("CARD_BANK", "Ameriabank")
 CARD_NUMBER = os.getenv("CARD_NUMBER", "4083060017694403")
 CARD_HOLDER = os.getenv("CARD_HOLDER", "Edgar Hakobyan")
-DB_PATH = os.getenv("DB_PATH", "edo_services.db")
+DB_PATH = os.getenv("DB_PATH", str(BASE_DIR / "edo_services.db"))
 
 REF_TARGET = 10
 REF_BONUS_AMD = 500
 
 if not TOKEN:
-    raise RuntimeError("BOT_TOKEN-ը նշված չէ։ Ավելացրու այն Railway Variables բաժնում։")
+    raise RuntimeError("BOT_TOKEN-ը նշված չէ։ Ավելացրու այն միջավայրի փոփոխականներում։")
 
 logging.basicConfig(level=logging.INFO)
 bot = Bot(TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
@@ -67,7 +70,10 @@ def now_iso() -> str:
 
 
 def db():
-    con = sqlite3.connect(DB_PATH, timeout=30.0)
+    db_file = Path(DB_PATH)
+    if db_file.parent and str(db_file.parent) not in ("", "."):
+        db_file.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(str(db_file), timeout=30.0)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA busy_timeout = 30000")
     return con
@@ -85,6 +91,7 @@ def init_db():
             balance INTEGER NOT NULL DEFAULT 0,
             referred_by INTEGER DEFAULT NULL,
             ref_bonus_claimed INTEGER NOT NULL DEFAULT 0,
+            ref_bonus_claims INTEGER NOT NULL DEFAULT 0,
             joined_at TEXT
         );
         CREATE TABLE IF NOT EXISTS orders(
@@ -124,6 +131,17 @@ def init_db():
             con.execute("ALTER TABLE users ADD COLUMN referred_by INTEGER DEFAULT NULL")
         if "ref_bonus_claimed" not in user_cols:
             con.execute("ALTER TABLE users ADD COLUMN ref_bonus_claimed INTEGER NOT NULL DEFAULT 0")
+        if "ref_bonus_claims" not in user_cols:
+            con.execute("ALTER TABLE users ADD COLUMN ref_bonus_claims INTEGER NOT NULL DEFAULT 0")
+
+        # Եթե հին բազայում ref_bonus_claimed=1 է եղել, միգրացնենք ref_bonus_claims-ի
+        con.execute("""
+            UPDATE users
+            SET ref_bonus_claims = CASE
+                WHEN ref_bonus_claimed = 1 AND ref_bonus_claims = 0 THEN 1
+                ELSE ref_bonus_claims
+            END
+        """)
 
         order_cols = [r["name"] for r in con.execute("PRAGMA table_info(orders)").fetchall()]
         if "payment_method" not in order_cols:
@@ -177,25 +195,31 @@ def register_user(user, referrer_id: int | None = None) -> tuple[bool, int | Non
                 valid_ref = referrer_id
 
         con.execute("""
-            INSERT INTO users(user_id, username, full_name, balance, referred_by, ref_bonus_claimed, joined_at)
-            VALUES(?, ?, ?, 0, ?, 0, ?)
+            INSERT INTO users(user_id, username, full_name, balance, referred_by, ref_bonus_claimed, ref_bonus_claims, joined_at)
+            VALUES(?, ?, ?, 0, ?, 0, 0, ?)
         """, (uid, user.username or "", user.full_name or "", valid_ref, now_iso()))
         return True, valid_ref
 
 
-def get_referral_stats(user_id: int) -> tuple[int, bool]:
+def get_referral_stats(user_id: int) -> tuple[int, int, int]:
+    """
+    Վերադարձնում է՝ (total_referrals, claims_used, unclaimed_bonuses)
+    """
     with db() as con:
         cnt_row = con.execute(
             "SELECT COUNT(*) AS n FROM users WHERE referred_by=?",
             (user_id,)
         ).fetchone()
-        count = int(cnt_row["n"]) if cnt_row else 0
+        total_refs = int(cnt_row["n"]) if cnt_row else 0
+
         u_row = con.execute(
-            "SELECT ref_bonus_claimed FROM users WHERE user_id=?",
+            "SELECT ref_bonus_claims FROM users WHERE user_id=?",
             (user_id,)
         ).fetchone()
-        claimed = bool(u_row["ref_bonus_claimed"]) if u_row else False
-        return count, claimed
+        claims_used = int(u_row["ref_bonus_claims"]) if u_row else 0
+
+        unclaimed = max(0, (total_refs // REF_TARGET) - claims_used)
+        return total_refs, claims_used, unclaimed
 
 
 def get_balance(user_id: int) -> int:
@@ -251,13 +275,12 @@ def services_kb():
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def referral_kb(count: int, claimed: bool) -> InlineKeyboardMarkup:
-    if claimed:
-        btn_text = "✅ Ռեֆերալ բոնուսը ստացված է (500 ֏)"
-    elif count >= REF_TARGET:
-        btn_text = f"🎁 Ստանալ ռեֆերալ բոնուսը ({REF_BONUS_AMD:,} ֏)"
+def referral_kb(total_refs: int, unclaimed: int) -> InlineKeyboardMarkup:
+    if unclaimed > 0:
+        btn_text = f"🎁 Ստանալ ռեֆերալ բոնուսը (+{REF_BONUS_AMD:,} ֏)"
     else:
-        btn_text = f"🎁 Ստանալ ռեֆերալ բոնուսը ({count}/{REF_TARGET})"
+        in_cycle = total_refs % REF_TARGET
+        btn_text = f"🎁 Ռեֆերալ բոնուս ({in_cycle}/{REF_TARGET})"
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text=btn_text, callback_data="ref:claim")]
     ])
@@ -314,24 +337,33 @@ def create_order_record(user_id: int, service_key: str, details: str, payment_me
         return int(cur.lastrowid)
 
 
-def build_referral_text(uid: int, count: int, claimed: bool) -> str:
+def build_referral_text(uid: int, total_refs: int, claims_used: int, unclaimed: int) -> str:
     ref_link = f"https://t.me/{BOT_USERNAME}?start=ref_{uid}" if BOT_USERNAME else f"ref_{uid}"
-    progress = min(count, REF_TARGET)
-    bar_filled = "🟩" * progress
-    bar_empty = "⬜" * (REF_TARGET - progress)
-    if claimed:
-        status_line = "✅ <b>Կարգավիճակ՝</b> 500 ֏ բոնուսն արդեն փոխանցվել է բալանսիդ։"
-    elif count >= REF_TARGET:
-        status_line = "🎉 <b>Պայմանը կատարված է։</b> Սեղմիր ներքևի կոճակը՝ 500 ֏ ստանալու համար։"
+    in_cycle = total_refs % REF_TARGET
+    next_milestone = ((total_refs // REF_TARGET) + 1) * REF_TARGET
+    left_for_next = next_milestone - total_refs
+
+    bar_filled = "🟩" * in_cycle
+    bar_empty = "⬜" * (REF_TARGET - in_cycle)
+
+    if unclaimed > 0:
+        status_line = (
+            f"🎉 <b>Հասանելի բոնուս կա՝</b> կարող ես ստանալ <b>{unclaimed * REF_BONUS_AMD:,} ֏</b> "
+            f"({unclaimed} × {REF_BONUS_AMD:,} ֏)։ Սեղմիր կոճակը ներքևում։"
+        )
     else:
-        left = REF_TARGET - count
-        status_line = f"⏳ Մնացել է հրավիրել <b>{left}</b> հոգի (պետք է բացեն հղումը և սեղմեն Start)։"
+        status_line = (
+            f"⏳ Հաջորդ <b>{REF_BONUS_AMD:,} ֏</b> բոնուսի համար մնացել է հրավիրել <b>{left_for_next}</b> հոգի "
+            f"(նպատակը՝ <code>{next_milestone}</code> հրավիրված)։"
+        )
 
     return (
-        "👥 <b>ՌԵՖԵՐԱԼ ԾՐԱԳԻՐ · ՍՏԱՑԻՐ 500 ֏</b>\n"
+        "👥 <b>ՌԵՖԵՐԱԼ ԾՐԱԳԻՐ · ԱՄԵՆ 10 ՀՈԳՈՒ ԴԻՄԱՑ 500 ֏</b>\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
-        f"Հրավիրիր <b>{REF_TARGET}</b> ընկերոջ քո անհատական հղումով (որոնք կսեղմեն <b>Start</b>) և ստացիր <b>{REF_BONUS_AMD:,} ֏</b> քո բալանսին։\n\n"
-        f"📊 <b>Առաջընթաց՝</b> <code>{count}/{REF_TARGET}</code>\n"
+        f"Ամեն <b>{REF_TARGET}</b> նոր հրավիրված ընկերոջ դիմաց (ովքեր կսեղմեն <b>Start</b>) ստանում ես <b>{REF_BONUS_AMD:,} ֏</b> քո բալանսին՝ առանց սահմանափակման։\n\n"
+        f"📊 <b>Ընդամենը հրավիրված՝</b> <code>{total_refs}</code>\n"
+        f"🔄 <b>Ընթացիկ ցիկլ՝</b> <code>{in_cycle}/{REF_TARGET}</code>\n"
+        f"🏆 <b>Ստացված բոնուսներ՝</b> <code>{claims_used}</code> անգամ ({claims_used * REF_BONUS_AMD:,} ֏)\n"
         f"{bar_filled}{bar_empty}\n\n"
         f"🔗 <b>Քո ռեֆերալ հղումը (սեղմիր՝ պատճենելու համար)՝</b>\n"
         f"<code>{escape(ref_link)}</code>\n"
@@ -353,12 +385,13 @@ async def start(message: Message):
 
     is_new, valid_ref = register_user(message.from_user, referrer_id=ref_id)
     if is_new and valid_ref:
-        ref_count, _ = get_referral_stats(valid_ref)
+        ref_count, _, _ = get_referral_stats(valid_ref)
+        in_cycle = ref_count % REF_TARGET
         try:
             await bot.send_message(
                 valid_ref,
                 f"🎉 Քո ռեֆերալ հղումով միացավ նոր օգտատեր՝ <b>{escape(message.from_user.first_name or 'ընկեր')}</b>։\n"
-                f"📊 Քո ռեֆերալ հաշվիչը՝ <b>{ref_count}/{REF_TARGET}</b>"
+                f"📊 Ընդամենը հրավիրված՝ <b>{ref_count}</b> (ընթացիկ ցիկլ՝ <b>{in_cycle}/{REF_TARGET}</b>)"
             )
         except Exception:
             logging.exception("Չհաջողվեց ծանուցել հրավիրողին")
@@ -368,7 +401,7 @@ async def start(message: Message):
     await message.answer(
         f"✨ <b>EDO SERVICES</b> · Բարի գալուստ, <b>{name}</b>։ 👋\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
-        "Այստեղ կարող ես արագ պատվիրել թվային ծառայություններ, լիցքավորել բալանսը, վճարել Stars-ով կամ հրավիրել ընկերների և ստանալ <b>500 ֏</b> բոնուս։\n\n"
+        "Այստեղ կարող ես արագ պատվիրել թվային ծառայություններ, լիցքավորել բալանսը, վճարել Stars-ով կամ հրավիրել ընկերների և ստանալ <b>500 ֏</b> բոնուս ամեն 10 հոգու դիմաց։\n\n"
         f"💰 <b>Ընթացիկ բալանս՝</b> <code>{bal:,} ֏</code>\n"
         "👇 Ընտրիր անհրաժեշտ բաժինը ներքևի մենյուից։",
         reply_markup=main_menu()
@@ -380,10 +413,10 @@ async def referral_menu(message: Message):
     clear_user_states(message.from_user.id)
     register_user(message.from_user)
     uid = message.from_user.id
-    count, claimed = get_referral_stats(uid)
+    total_refs, claims_used, unclaimed = get_referral_stats(uid)
     await message.answer(
-        build_referral_text(uid, count, claimed),
-        reply_markup=referral_kb(count, claimed)
+        build_referral_text(uid, total_refs, claims_used, unclaimed),
+        reply_markup=referral_kb(total_refs, unclaimed)
     )
 
 
@@ -395,45 +428,43 @@ async def claim_referral_bonus(call: CallbackQuery):
     with db() as con:
         con.execute("BEGIN IMMEDIATE")
         u_row = con.execute(
-            "SELECT balance, ref_bonus_claimed FROM users WHERE user_id=?",
+            "SELECT balance, ref_bonus_claims FROM users WHERE user_id=?",
             (uid,)
         ).fetchone()
-        claimed = bool(u_row["ref_bonus_claimed"]) if u_row else False
+        claims_used = int(u_row["ref_bonus_claims"]) if u_row else 0
+
         cnt_row = con.execute(
             "SELECT COUNT(*) AS n FROM users WHERE referred_by=?",
             (uid,)
         ).fetchone()
-        count = int(cnt_row["n"]) if cnt_row else 0
+        total_refs = int(cnt_row["n"]) if cnt_row else 0
 
-        if claimed:
+        unclaimed = max(0, (total_refs // REF_TARGET) - claims_used)
+        if unclaimed <= 0:
             con.rollback()
+            next_milestone = ((total_refs // REF_TARGET) + 1) * REF_TARGET
+            left = next_milestone - total_refs
             return await call.answer(
-                "✅ Դու արդեն ստացել ես քո 500 ֏ ռեֆերալ բոնուսը։",
+                f"❌ Դեռ հասանելի բոնուս չկա ({total_refs} հրավիրված)։ Հաջորդ 500 ֏-ի համար մնացել է ևս {left} հոգի։",
                 show_alert=True
             )
 
-        if count < REF_TARGET:
-            con.rollback()
-            left = REF_TARGET - count
-            return await call.answer(
-                f"❌ Դեռ բավարար չէ ({count}/{REF_TARGET})։ Պետք է հրավիրես ևս {left} հոգու, որոնք կսեղմեն Start։",
-                show_alert=True
-            )
-
+        reward_amount = REF_BONUS_AMD * unclaimed
+        new_claims_used = claims_used + unclaimed
         con.execute(
-            "UPDATE users SET balance = balance + ?, ref_bonus_claimed = 1 WHERE user_id=?",
-            (REF_BONUS_AMD, uid)
+            "UPDATE users SET balance = balance + ?, ref_bonus_claimed = 1, ref_bonus_claims = ? WHERE user_id=?",
+            (reward_amount, new_claims_used, uid)
         )
         con.execute(
             "INSERT INTO ledger(user_id, amount, note, created_at) VALUES(?, ?, ?, ?)",
-            (uid, REF_BONUS_AMD, f"Ռեֆերալ բոնուս ({REF_TARGET}/{REF_TARGET})", now_iso())
+            (uid, reward_amount, f"Ռեֆերալ բոնուս ({unclaimed} × {REF_BONUS_AMD} ֏)", now_iso())
         )
         new_bal = int(con.execute("SELECT balance FROM users WHERE user_id=?", (uid,)).fetchone()["balance"])
 
-    await call.answer(f"🎉 Շնորհավորում ենք։ +{REF_BONUS_AMD:,} ֏ ավելացվեց քո բալանսին։", show_alert=True)
+    await call.answer(f"🎉 Շնորհավորում ենք։ +{reward_amount:,} ֏ ավելացվեց քո բալանսին։", show_alert=True)
     await call.message.edit_text(
-        build_referral_text(uid, count, True) + f"\n\n💰 <b>Նոր բալանս՝</b> <code>{new_bal:,} ֏</code>",
-        reply_markup=referral_kb(count, True)
+        build_referral_text(uid, total_refs, new_claims_used, 0) + f"\n\n💰 <b>Նոր բալանս՝</b> <code>{new_bal:,} ֏</code>",
+        reply_markup=referral_kb(total_refs, 0)
     )
 
 
@@ -636,7 +667,7 @@ async def how_it_works(message: Message):
         "1️⃣ <b>Ընտրիր ծառայությունը</b> «🛍 Ծառայություններ» բաժնից։\n"
         "2️⃣ <b>Ընտրիր վճարման եղանակը</b>՝ բալանսով, Telegram Stars-ով կամ հետագա պայմանավորվածությամբ։\n"
         "3️⃣ <b>Ուղարկիր մանրամասները</b> և ստացիր պատվերի համարը։\n"
-        "4️⃣ <b>Հրավիրիր 10 ընկեր</b> «👥 Ռեֆերալ» բաժնով և ստացիր <b>500 ֏</b> բոնուս քո բալանսին։"
+        "4️⃣ <b>Հրավիրիր 10 ընկեր</b> «👥 Ռեֆերալ» բաժնով և ստացիր <b>500 ֏</b> բոնուս ամեն 10 հոգու դիմաց։"
     )
 
 
@@ -1147,7 +1178,7 @@ async def main():
     init_db()
     me = await bot.get_me()
     BOT_USERNAME = me.username or ""
-    logging.info("Edo Services bot (@%s) is running", BOT_USERNAME)
+    logging.info("Edo Services bot (@%s) is running | DB: %s", BOT_USERNAME, DB_PATH)
     await dp.start_polling(bot)
 
 
